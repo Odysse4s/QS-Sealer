@@ -7,8 +7,10 @@ import (
 // VerifyPayload verifies a Dilithium signature against a 64-byte payload and public key.
 //
 // Returns true if the signature is valid for the given payload under the
-// provided public key, false otherwise. This function does not return an error;
-// any invalid input (wrong sizes, corrupted data) simply returns false.
+// provided public key, false otherwise. Nil keys or malformed inputs safely return false.
 func VerifyPayload(payload []byte, signature []byte, pubKey *mode3.PublicKey) bool {
+	if pubKey == nil || len(payload) != 64 || len(signature) == 0 {
+		return false
+	}
 	return mode3.Verify(pubKey, payload, signature)
 }

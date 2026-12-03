@@ -32,7 +32,7 @@ It provides three core workflows:
 All cryptographic operations use post-quantum algorithms recommended by NIST:
   • ML-DSA / Dilithium Mode 3 (FIPS 204) for digital signatures
   • ML-KEM-768 (FIPS 203) for key encapsulation / encryption`,
-	Version: "1.0.0",
+	Version: "2.0.0",
 }
 
 // Execute runs the root command and exits with code 1 on error.

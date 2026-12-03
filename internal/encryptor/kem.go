@@ -9,15 +9,16 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/cloudflare/circl/kem"
 	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
 )
 
+// maxPEMFileSize caps key file reads at 1 MiB to prevent OOM on misconfigured paths.
+const maxPEMFileSize = 1 * 1024 * 1024
+
 // GenerateEncryptionKeypair generates a new ML-KEM-768 key encapsulation keypair.
-//
-// Returns the public key (for encapsulation) and private key (for decapsulation),
-// or an error if key generation fails.
 func GenerateEncryptionKeypair() (kem.PublicKey, kem.PrivateKey, error) {
 	pub, priv, err := mlkem768.Scheme().GenerateKeyPair()
 	if err != nil {
@@ -26,11 +27,11 @@ func GenerateEncryptionKeypair() (kem.PublicKey, kem.PrivateKey, error) {
 	return pub, priv, nil
 }
 
-// SaveEncPublicKeyPEM saves an ML-KEM public key to PEM format.
-//
-// The file is written with 0644 permissions. The PEM block type is
-// "MLKEM768 PUBLIC KEY".
+// SaveEncPublicKeyPEM saves an ML-KEM public key to PEM format with 0644 permissions.
 func SaveEncPublicKeyPEM(key kem.PublicKey, path string) error {
+	if key == nil {
+		return fmt.Errorf("encryptor: public key cannot be nil")
+	}
 	raw, err := key.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("encryptor: marshal public key: %w", err)
@@ -41,17 +42,17 @@ func SaveEncPublicKeyPEM(key kem.PublicKey, path string) error {
 		Bytes: raw,
 	}
 	data := pem.EncodeToMemory(block)
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := writeFileAtomic(path, data, 0644); err != nil {
 		return fmt.Errorf("encryptor: save public key: %w", err)
 	}
 	return nil
 }
 
-// SaveEncPrivateKeyPEM saves an ML-KEM private key to PEM format.
-//
-// The file is written with 0600 permissions (owner read/write only) to protect
-// the sensitive key material. The PEM block type is "MLKEM768 PRIVATE KEY".
+// SaveEncPrivateKeyPEM saves an ML-KEM private key to PEM format with strict 0600 permissions.
 func SaveEncPrivateKeyPEM(key kem.PrivateKey, path string) error {
+	if key == nil {
+		return fmt.Errorf("encryptor: private key cannot be nil")
+	}
 	raw, err := key.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("encryptor: marshal private key: %w", err)
@@ -64,18 +65,15 @@ func SaveEncPrivateKeyPEM(key kem.PrivateKey, path string) error {
 	}
 	data := pem.EncodeToMemory(block)
 	defer zeroizeKEM(data)
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := writeFileAtomic(path, data, 0600); err != nil {
 		return fmt.Errorf("encryptor: save private key: %w", err)
 	}
 	return nil
 }
 
 // LoadEncPublicKeyPEM loads an ML-KEM public key from a PEM file.
-//
-// The file must contain a valid PEM block with type "MLKEM768 PUBLIC KEY".
-// The raw bytes are deserialized using the ML-KEM-768 scheme's unmarshaler.
 func LoadEncPublicKeyPEM(path string) (kem.PublicKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path, maxPEMFileSize)
 	if err != nil {
 		return nil, fmt.Errorf("encryptor: read public key file: %w", err)
 	}
@@ -96,11 +94,8 @@ func LoadEncPublicKeyPEM(path string) (kem.PublicKey, error) {
 }
 
 // LoadEncPrivateKeyPEM loads an ML-KEM private key from a PEM file.
-//
-// The file must contain a valid PEM block with type "MLKEM768 PRIVATE KEY".
-// The raw bytes are deserialized using the ML-KEM-768 scheme's unmarshaler.
 func LoadEncPrivateKeyPEM(path string) (kem.PrivateKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path, maxPEMFileSize)
 	if err != nil {
 		return nil, fmt.Errorf("encryptor: read private key file: %w", err)
 	}
@@ -123,11 +118,10 @@ func LoadEncPrivateKeyPEM(path string) (kem.PrivateKey, error) {
 }
 
 // Encapsulate generates a shared secret and KEM ciphertext using the public key.
-//
-// The returned ciphertext should be transmitted to the holder of the corresponding
-// private key, who can recover the shared secret via Decapsulate. The shared
-// secret is suitable for use as a symmetric encryption key (32 bytes for AES-256).
 func Encapsulate(pubKey kem.PublicKey) (ciphertext []byte, sharedSecret []byte, err error) {
+	if pubKey == nil {
+		return nil, nil, fmt.Errorf("encryptor: public key cannot be nil")
+	}
 	ct, ss, err := mlkem768.Scheme().Encapsulate(pubKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encryptor: encapsulate: %w", err)
@@ -136,15 +130,65 @@ func Encapsulate(pubKey kem.PublicKey) (ciphertext []byte, sharedSecret []byte, 
 }
 
 // Decapsulate recovers the shared secret from KEM ciphertext using the private key.
-//
-// Given the ciphertext produced by Encapsulate and the corresponding private key,
-// this function recovers the same shared secret that was generated during encapsulation.
 func Decapsulate(privKey kem.PrivateKey, ciphertext []byte) (sharedSecret []byte, err error) {
+	if privKey == nil {
+		return nil, fmt.Errorf("encryptor: private key cannot be nil")
+	}
+	if len(ciphertext) != KEMCTSize {
+		return nil, fmt.Errorf("encryptor: invalid KEM ciphertext length: got %d, want %d", len(ciphertext), KEMCTSize)
+	}
 	ss, err := mlkem768.Scheme().Decapsulate(privKey, ciphertext)
 	if err != nil {
 		return nil, fmt.Errorf("encryptor: decapsulate: %w", err)
 	}
 	return ss, nil
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes)
+	}
+	return os.ReadFile(path)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".qs-sealer-key-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err = tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // zeroizeKEM overwrites a byte slice with zeros to remove sensitive material from memory.

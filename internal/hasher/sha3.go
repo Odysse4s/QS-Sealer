@@ -14,28 +14,31 @@ import (
 
 // HashFile streams a file through SHA3-512 using a 4MB buffer for optimal throughput.
 // Returns the 64-byte digest. O(1) memory complexity regardless of file size.
-//
-// The function opens the file in read-only mode, streams its contents through
-// a SHA3-512 hasher using a 4MB intermediate buffer, and returns the resulting
-// 64-byte digest. File close errors are properly handled and reported.
 func HashFile(filepath string) ([]byte, error) {
+	digest, _, err := HashFileWithSize(filepath)
+	return digest, err
+}
+
+// HashFileWithSize streams a file through SHA3-512 using a 4MB buffer and returns
+// both the 64-byte digest and the exact number of bytes hashed.
+func HashFileWithSize(filepath string) ([]byte, int64, error) {
 	file, err := os.Open(filepath)
 	if err != nil {
-		return nil, fmt.Errorf("hasher: open file: %w", err)
+		return nil, 0, fmt.Errorf("hasher: open file: %w", err)
 	}
 
-	hasher := sha3.New512()
+	h := sha3.New512()
 	buf := make([]byte, 4*1024*1024) // 4MB buffer for optimal throughput
 
-	if _, err := io.CopyBuffer(hasher, file, buf); err != nil {
-		// Attempt to close even on copy failure; report the copy error as primary.
+	n, err := io.CopyBuffer(h, file, buf)
+	if err != nil {
 		_ = file.Close()
-		return nil, fmt.Errorf("hasher: read file: %w", err)
+		return nil, 0, fmt.Errorf("hasher: read file: %w", err)
 	}
 
 	if err := file.Close(); err != nil {
-		return nil, fmt.Errorf("hasher: close file: %w", err)
+		return nil, 0, fmt.Errorf("hasher: close file: %w", err)
 	}
 
-	return hasher.Sum(nil), nil
+	return h.Sum(nil), n, nil
 }

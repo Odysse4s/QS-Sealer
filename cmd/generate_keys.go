@@ -12,10 +12,6 @@ import (
 )
 
 // generateKeysCmd generates post-quantum cryptographic keypairs.
-//
-// By default it produces a Dilithium Mode 3 (ML-DSA) signing keypair.
-// When the --encryption flag is set it additionally generates an ML-KEM-768
-// key encapsulation keypair for hybrid encryption workflows.
 var generateKeysCmd = &cobra.Command{
 	Use:   "generate-keys",
 	Short: "Generate quantum-safe signing (and optional encryption) keypairs",
@@ -41,11 +37,10 @@ Output files:
 func init() {
 	generateKeysCmd.Flags().StringP("output-dir", "o", ".", "Directory to write key files to")
 	generateKeysCmd.Flags().BoolP("encryption", "e", false, "Also generate ML-KEM-768 encryption keypair")
+	generateKeysCmd.Flags().Bool("overwrite", false, "Overwrite existing key files if they already exist")
 }
 
 // runGenerateKeys is the main execution function for the generate-keys command.
-// It creates output directories, generates keypairs, saves PEM files, and
-// prints a summary of generated artifacts to the terminal.
 func runGenerateKeys(cmd *cobra.Command, args []string) error {
 	outputDir, err := cmd.Flags().GetString("output-dir")
 	if err != nil {
@@ -57,8 +52,31 @@ func runGenerateKeys(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to read --encryption flag: %w", err)
 	}
 
-	// Ensure the output directory exists.
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+	overwriteFlag, err := cmd.Flags().GetBool("overwrite")
+	if err != nil {
+		return fmt.Errorf("failed to read --overwrite flag: %w", err)
+	}
+
+	pubKeyPath := filepath.Join(outputDir, "qs-sealer.pub.pem")
+	privKeyPath := filepath.Join(outputDir, "qs-sealer.priv.pem")
+	encPubKeyPath := filepath.Join(outputDir, "qs-sealer.enc.pub.pem")
+	encPrivKeyPath := filepath.Join(outputDir, "qs-sealer.enc.priv.pem")
+
+	// Guard against accidentally overwriting existing private/public keys.
+	if !overwriteFlag {
+		targets := []string{pubKeyPath, privKeyPath}
+		if encryptionFlag {
+			targets = append(targets, encPubKeyPath, encPrivKeyPath)
+		}
+		for _, p := range targets {
+			if _, err := os.Stat(p); err == nil {
+				return fmt.Errorf("key file %q already exists; use --overwrite to replace it", p)
+			}
+		}
+	}
+
+	// Ensure the output directory exists with owner-only permissions.
+	if err := os.MkdirAll(outputDir, 0o700); err != nil {
 		return fmt.Errorf("failed to create output directory %q: %w", outputDir, err)
 	}
 
@@ -69,9 +87,6 @@ func runGenerateKeys(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate Dilithium keypair: %w", err)
 	}
-
-	pubKeyPath := filepath.Join(outputDir, "qs-sealer.pub.pem")
-	privKeyPath := filepath.Join(outputDir, "qs-sealer.priv.pem")
 
 	if err := qscrypto.SavePublicKeyPEM(pubKey, pubKeyPath); err != nil {
 		return fmt.Errorf("failed to save public key to %q: %w", pubKeyPath, err)
@@ -94,9 +109,6 @@ func runGenerateKeys(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("failed to generate ML-KEM keypair: %w", err)
 		}
-
-		encPubKeyPath := filepath.Join(outputDir, "qs-sealer.enc.pub.pem")
-		encPrivKeyPath := filepath.Join(outputDir, "qs-sealer.enc.priv.pem")
 
 		if err := encryptor.SaveEncPublicKeyPEM(encPubKey, encPubKeyPath); err != nil {
 			return fmt.Errorf("failed to save encryption public key to %q: %w", encPubKeyPath, err)

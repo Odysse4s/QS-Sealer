@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -16,30 +17,22 @@ import (
 )
 
 // verifyCmd verifies a sealed evidence file against its manifest.
-//
-// It re-computes the file hash, compares it to the manifest in constant time,
-// rebuilds the signing payload, and verifies the Dilithium signature. When
-// --decrypt is set, it first decrypts the .qsenc file using the ML-KEM
-// private key before performing verification.
 var verifyCmd = &cobra.Command{
 	Use:   "verify",
 	Short: "Verify a sealed evidence file against its manifest",
 	Long: `Verify the integrity and authenticity of a sealed evidence file.
 
-This command performs two independent checks:
+This command performs independent cryptographic checks:
 
-  1. Hash verification  — Re-computes the SHA3-512 hash of the file and
-                          compares it (constant-time) to the hash recorded
-                          in the manifest.
-  2. Signature check    — Rebuilds the signing payload and verifies the
-                          Dilithium Mode 3 digital signature using the
-                          provided public key.
+  1. Key ID check       — Verifies the loaded public key matches the manifest.
+  2. Size & hash check  — Re-computes the SHA3-512 hash of the file and
+                          compares it (constant-time) to the manifest hash.
+  3. Signature check    — Rebuilds the domain-separated signing payload and
+                          verifies the Dilithium Mode 3 digital signature.
 
-When --decrypt is set, the command first decrypts the .qsenc encrypted file
-using the ML-KEM private key, then verifies the decrypted output.
-
-Both checks must pass for verification to succeed. The command exits with
-code 0 on success and code 1 on failure.`,
+When --decrypt is set, the command decrypts the .qsenc file into a staging
+file, verifies all cryptographic checks on the decrypted data, and atomically
+moves it to --output only after verification succeeds.`,
 	Example: `  # Verify a sealed file
   qs-sealer verify --file evidence.zip --manifest manifest.json \
     --key qs-sealer.pub.pem
@@ -58,6 +51,7 @@ func init() {
 	verifyCmd.Flags().Bool("decrypt", false, "Decrypt a .qsenc file before verification")
 	verifyCmd.Flags().String("enc-key", "", "Path to the ML-KEM private key PEM file (required if --decrypt)")
 	verifyCmd.Flags().StringP("output", "o", "", "Output path for the decrypted file (required if --decrypt)")
+	verifyCmd.Flags().Bool("overwrite", false, "Overwrite --output file if it already exists")
 
 	_ = verifyCmd.MarkFlagRequired("file")
 	_ = verifyCmd.MarkFlagRequired("manifest")
@@ -65,8 +59,6 @@ func init() {
 }
 
 // runVerify is the main execution function for the verify command.
-// It orchestrates optional decryption, hash comparison, signature verification,
-// and user-facing result output.
 func runVerify(cmd *cobra.Command, args []string) error {
 	// ── Read flags ──────────────────────────────────────────────────────────
 	filePath, err := cmd.Flags().GetString("file")
@@ -99,6 +91,11 @@ func runVerify(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to read --output flag: %w", err)
 	}
 
+	overwriteFlag, err := cmd.Flags().GetBool("overwrite")
+	if err != nil {
+		return fmt.Errorf("failed to read --overwrite flag: %w", err)
+	}
+
 	// ── Validate decryption flags ──────────────────────────────────────────
 	if decryptFlag {
 		if encKeyPath == "" {
@@ -106,6 +103,11 @@ func runVerify(cmd *cobra.Command, args []string) error {
 		}
 		if outputFilePath == "" {
 			return fmt.Errorf("--output is required when --decrypt is set")
+		}
+		if !overwriteFlag {
+			if _, err := os.Stat(outputFilePath); err == nil {
+				return fmt.Errorf("output file %q already exists; use --overwrite to overwrite", outputFilePath)
+			}
 		}
 	}
 
@@ -116,7 +118,28 @@ func runVerify(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load manifest from %q: %w", manifestPath, err)
 	}
 
-	// ── Optional decryption ────────────────────────────────────────────────
+	// ── Load Dilithium public key and check key ID ─────────────────────────
+	fmt.Fprintf(os.Stderr, "🔑 Loading Dilithium public key from %s...\n", keyPath)
+	pubKey, err := qscrypto.LoadPublicKeyPEM(keyPath)
+	if err != nil {
+		return fmt.Errorf("failed to load public key from %q: %w", keyPath, err)
+	}
+
+	keyID := qscrypto.PublicKeyID(pubKey)
+	if subtle.ConstantTimeCompare([]byte(keyID), []byte(m.PublicKeyID)) != 1 {
+		return fmt.Errorf("public key ID mismatch: loaded key is %s, manifest expects %s", keyID, m.PublicKeyID)
+	}
+
+	// ── Optional decryption (staged until signature verification succeeds) ─
+	verifyTargetPath := filePath
+	stagedTempPath := ""
+	committedOutput := false
+	defer func() {
+		if stagedTempPath != "" && !committedOutput {
+			_ = os.Remove(stagedTempPath)
+		}
+	}()
+
 	if decryptFlag {
 		fmt.Fprintf(os.Stderr, "🔓 Decrypting %s...\n", filePath)
 
@@ -125,32 +148,28 @@ func runVerify(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to load ML-KEM private key from %q: %w", encKeyPath, err)
 		}
 
-		if err := encryptor.DecryptFile(filePath, outputFilePath, kemPrivKey); err != nil {
+		// Create a staging path in the destination directory so unverified plaintext
+		// is never committed to outputFilePath.
+		outDir := filepath.Dir(outputFilePath)
+		tmpFile, err := os.CreateTemp(outDir, ".qs-sealer-verify-*.tmp")
+		if err != nil {
+			return fmt.Errorf("failed to create staging file in %q: %w", outDir, err)
+		}
+		stagedTempPath = tmpFile.Name()
+		_ = tmpFile.Close()
+		_ = os.Remove(stagedTempPath)
+
+		if err := encryptor.DecryptFile(filePath, stagedTempPath, kemPrivKey); err != nil {
 			return fmt.Errorf("failed to decrypt file %q: %w", filePath, err)
 		}
 
-		fmt.Fprintf(os.Stderr, "   ✅ Decrypted to: %s\n", outputFilePath)
-
-		// Verify against the decrypted file from here on.
-		filePath = outputFilePath
-	}
-
-	// ── Load Dilithium public key ──────────────────────────────────────────
-	fmt.Fprintf(os.Stderr, "🔑 Loading Dilithium public key from %s...\n", keyPath)
-	pubKey, err := qscrypto.LoadPublicKeyPEM(keyPath)
-	if err != nil {
-		return fmt.Errorf("failed to load public key from %q: %w", keyPath, err)
-	}
-
-	keyID := qscrypto.PublicKeyID(pubKey)
-	if keyID != m.PublicKeyID {
-		fmt.Fprintf(os.Stderr, " ⚠️  WARNING: Loaded public key ID (%s) does not match manifest key ID (%s)!\n", keyID, m.PublicKeyID)
+		verifyTargetPath = stagedTempPath
 	}
 
 	// ── Cross-check file size ──────────────────────────────────────────────
-	fileInfo, err := os.Stat(filePath)
+	fileInfo, err := os.Stat(verifyTargetPath)
 	if err != nil {
-		return fmt.Errorf("failed to stat file %q: %w", filePath, err)
+		return fmt.Errorf("failed to stat file %q: %w", verifyTargetPath, err)
 	}
 	if fileInfo.Size() != m.FileSizeBytes {
 		fmt.Fprintf(os.Stderr, " ❌ File size mismatch: manifest says %d bytes, actual is %d bytes\n", m.FileSizeBytes, fileInfo.Size())
@@ -158,10 +177,13 @@ func runVerify(cmd *cobra.Command, args []string) error {
 	}
 
 	// ── Recompute file hash ────────────────────────────────────────────────
-	fmt.Fprintf(os.Stderr, "🔒 Computing SHA3-512 hash of %s...\n", filePath)
-	recomputedHash, err := hasher.HashFile(filePath)
+	fmt.Fprintf(os.Stderr, "🔒 Computing SHA3-512 hash...\n")
+	recomputedHash, hashedBytes, err := hasher.HashFileWithSize(verifyTargetPath)
 	if err != nil {
-		return fmt.Errorf("failed to hash file %q: %w", filePath, err)
+		return fmt.Errorf("failed to hash file %q: %w", verifyTargetPath, err)
+	}
+	if hashedBytes != m.FileSizeBytes {
+		return fmt.Errorf("file size changed during hashing: expected %d, hashed %d", m.FileSizeBytes, hashedBytes)
 	}
 	recomputedHashHex := hex.EncodeToString(recomputedHash)
 
@@ -191,6 +213,14 @@ func runVerify(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(os.Stderr, "\n══════════════════════════════════════════════\n")
 
 	if hashMatch && sigValid {
+		// Commit staged decrypted file only after full cryptographic verification passes.
+		if decryptFlag {
+			if err := os.Rename(stagedTempPath, outputFilePath); err != nil {
+				return fmt.Errorf("failed to commit verified decrypted file to %q: %w", outputFilePath, err)
+			}
+			committedOutput = true
+		}
+
 		fmt.Fprintf(os.Stderr, " ✅ VERIFICATION PASSED\n")
 		fmt.Fprintf(os.Stderr, "══════════════════════════════════════════════\n")
 		fmt.Fprintf(os.Stderr, " 📄 File:       %s\n", m.Filename)
@@ -205,7 +235,7 @@ func runVerify(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// At least one check failed.
+	// At least one check failed; staged decrypted file (if any) will be deleted by defer.
 	fmt.Fprintf(os.Stderr, " ❌ VERIFICATION FAILED\n")
 	fmt.Fprintf(os.Stderr, "══════════════════════════════════════════════\n")
 

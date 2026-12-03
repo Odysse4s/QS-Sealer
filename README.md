@@ -21,12 +21,12 @@ Designed for forensic chain-of-custody workflows — hash, sign, and optionally 
 
 ### Security Hardening
 
-- **Context-bound signatures** — Signature binds `hash ‖ size ‖ filename ‖ timestamp`, preventing detachment attacks
-- **O(1) streaming hash** — 4MB `io.CopyBuffer` for optimal NVMe throughput on 64GB+ files
-- **Chunked AES-GCM** — 1MB chunks with per-chunk authentication tags; tamper detected per-chunk
-- **Deterministic nonce derivation** — `base_nonce ⊕ chunk_index` prevents nonce reuse without random I/O
-- **Constant-time hash comparison** — Uses `crypto/subtle.ConstantTimeCompare` during verification
-- **Private key protection** — PEM files written with `0600` permissions
+- **Domain-separated, length-prefixed signatures** — Signature binds `"QS-SEALER-SIGN-V2\x00" ‖ hash ‖ size ‖ len(filename) ‖ filename ‖ len(timestamp) ‖ timestamp`, preventing detachment and delimiter-injection attacks
+- **O(1) streaming hash & single-pass encryption** — Constant-memory streaming eliminates TOCTOU races between hashing and encrypting
+- **Authenticated STREAM AES-256-GCM (v2)** — Chunked encryption with per-chunk AAD (`SHA3-256(header) ‖ chunk_index ‖ final_flag`), domain-separated key derivation, bounded chunk sizes (≤16 MiB), and strict EOF verification to prevent truncation, reordering, or OOM attacks
+- **Atomic file commits** — Encrypted outputs, decrypted outputs, keys, and manifests are staged in temp files and renamed atomically only after full verification and `Close()` succeed
+- **Constant-time comparisons** — Uses `crypto/subtle.ConstantTimeCompare` for hash and key ID checks
+- **Private key protection** — Key directories created with `0700`, private PEM files written atomically with `0600` permissions, and sensitive buffers zeroized after use
 
 ---
 
@@ -139,21 +139,22 @@ QS-Sealer/
 └── README.md
 ```
 
-### Encrypted File Format (`.qsenc`)
+### Encrypted File Format (`.qsenc` v2)
 
 ```
-┌──────────────────────────────────────┐
-│ Magic: "QSSEAL01" (8 bytes)         │
-│ Version: 0x01    (1 byte)           │
-│ Chunk Size: uint32 BE (4 bytes)     │
-│ KEM Ciphertext (1088 bytes)         │
-│ Base Nonce (12 bytes)               │
-├──────────────────────────────────────┤
-│ Chunk 0: [len][ciphertext+GCM tag]  │
-│ Chunk 1: [len][ciphertext+GCM tag]  │
-│ ...                                 │
-│ Terminator: 4 zero bytes            │
-└──────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ Magic: "QSSEAL01" (8 bytes)                              │
+│ Version: 0x02    (1 byte)                                │
+│ Chunk Size: uint32 BE (4 bytes, 1 B .. 16 MiB)           │
+│ KEM Ciphertext (1088 bytes)                              │
+│ Base Nonce (12 bytes)                                    │
+├──────────────────────────────────────────────────────────┤
+│ Chunk 0: [flag=0x00][len][ciphertext + 16B GCM tag]      │
+│ Chunk 1: [flag=0x00][len][ciphertext + 16B GCM tag]      │
+│ ...                                                      │
+│ Final:   [flag=0x01][len][ciphertext + 16B GCM tag]      │
+│ (Each chunk AAD = SHA3-256(header) || index || flag)     │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ---

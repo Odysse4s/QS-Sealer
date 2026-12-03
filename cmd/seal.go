@@ -19,10 +19,6 @@ import (
 )
 
 // sealCmd seals a file by hashing, signing, and optionally encrypting it.
-//
-// The command produces a tamper-evident JSON manifest that records the file's
-// SHA3-512 hash, Dilithium signature, metadata, and (if encrypted) the
-// encrypted file path and algorithm used.
 var sealCmd = &cobra.Command{
 	Use:   "seal",
 	Short: "Seal an evidence file with a quantum-safe signature and optional encryption",
@@ -30,9 +26,10 @@ var sealCmd = &cobra.Command{
 Dilithium Mode 3 (ML-DSA) private key, and writing a JSON manifest that
 records all sealing metadata.
 
-When --encrypt is set, the file is additionally encrypted using ML-KEM-768
-key encapsulation with AES-256-GCM symmetric encryption. The encrypted file
-is written alongside the original with a .qsenc extension.
+When --encrypt is set, the file is encrypted in a single streaming pass using
+ML-KEM-768 key encapsulation with authenticated chunked AES-256-GCM while
+computing the SHA3-512 hash simultaneously. The encrypted file is written
+alongside the original with a .qsenc extension.
 
 The resulting manifest contains:
   • File metadata (name, path, size, timestamp)
@@ -62,8 +59,6 @@ func init() {
 }
 
 // runSeal is the main execution function for the seal command.
-// It orchestrates hashing, signing, optional encryption, manifest creation,
-// and user-facing output.
 func runSeal(cmd *cobra.Command, args []string) error {
 	// ── Read flags ──────────────────────────────────────────────────────────
 	filePath, err := cmd.Flags().GetString("file")
@@ -96,6 +91,11 @@ func runSeal(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to read --overwrite flag: %w", err)
 	}
 
+	// ── Validate encryption flags ──────────────────────────────────────────
+	if encryptFlag && encKeyPath == "" {
+		return fmt.Errorf("--enc-key is required when --encrypt is set")
+	}
+
 	// ── Validate output paths ──────────────────────────────────────────────
 	if !overwriteFlag {
 		if _, err := os.Stat(outputPath); err == nil {
@@ -109,9 +109,20 @@ func runSeal(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// ── Validate encryption flags ──────────────────────────────────────────
-	if encryptFlag && encKeyPath == "" {
-		return fmt.Errorf("--enc-key is required when --encrypt is set")
+	// ── Validate input file ────────────────────────────────────────────────
+	fmt.Fprintf(os.Stderr, "📄 Processing file: %s\n", filePath)
+	fileInfo, err := os.Stat(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file %q: %w", filePath, err)
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return fmt.Errorf("input path %q is not a regular file", filePath)
+	}
+	basename := filepath.Base(filePath)
+
+	absPath, err := filepath.Abs(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve absolute path for %q: %w", filePath, err)
 	}
 
 	// ── Load Dilithium private key ─────────────────────────────────────────
@@ -121,31 +132,44 @@ func runSeal(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load private key from %q: %w", keyPath, err)
 	}
 
-	// Extract the public key for key ID computation.
-	cryptoPubKey := privKey.Public()
-	pubKey := cryptoPubKey.(*mode3.PublicKey)
+	pubKey, ok := privKey.Public().(*mode3.PublicKey)
+	if !ok || pubKey == nil {
+		return fmt.Errorf("failed to derive Dilithium public key from private key")
+	}
 	keyID := qscrypto.PublicKeyID(pubKey)
 
-	// ── Gather file metadata ───────────────────────────────────────────────
-	fmt.Fprintf(os.Stderr, "📄 Processing file: %s\n", filePath)
-	fileInfo, err := os.Stat(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to stat file %q: %w", filePath, err)
-	}
-	fileSize := fileInfo.Size()
-	basename := filepath.Base(filePath)
+	// ── Hash (and optionally encrypt in a single TOCTOU-free pass) ─────────
+	var hash []byte
+	var fileSize int64
+	encFilePath := ""
 
-	absPath, err := filepath.Abs(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve absolute path for %q: %w", filePath, err)
+	if encryptFlag {
+		fmt.Fprintf(os.Stderr, "🔐 Hashing and encrypting file in a single pass (ML-KEM-768 + AES-256-GCM)...\n")
+
+		kemPubKey, err := encryptor.LoadEncPublicKeyPEM(encKeyPath)
+		if err != nil {
+			return fmt.Errorf("failed to load ML-KEM public key from %q: %w", encKeyPath, err)
+		}
+
+		ciphertext, sharedSecret, err := encryptor.Encapsulate(kemPubKey)
+		if err != nil {
+			return fmt.Errorf("failed to encapsulate shared secret: %w", err)
+		}
+
+		encFilePath = filePath + ".qsenc"
+		hash, fileSize, err = encryptor.EncryptFileAndHash(filePath, encFilePath, sharedSecret, ciphertext)
+		if err != nil {
+			return fmt.Errorf("failed to encrypt and hash file: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "   ✅ Encrypted file: %s\n", encFilePath)
+	} else {
+		fmt.Fprintf(os.Stderr, "🔒 Computing SHA3-512 hash...\n")
+		hash, fileSize, err = hasher.HashFileWithSize(filePath)
+		if err != nil {
+			return fmt.Errorf("failed to hash file %q: %w", filePath, err)
+		}
 	}
 
-	// ── Hash the file ──────────────────────────────────────────────────────
-	fmt.Fprintf(os.Stderr, "🔒 Computing SHA3-512 hash...\n")
-	hash, err := hasher.HashFile(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to hash file %q: %w", filePath, err)
-	}
 	hashHex := hex.EncodeToString(hash)
 	fmt.Fprintf(os.Stderr, "   Hash: %s\n", hashHex)
 
@@ -164,38 +188,15 @@ func runSeal(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to sign payload: %w", err)
 	}
 
-	// ── Optional encryption ────────────────────────────────────────────────
-	encFilePath := ""
-	if encryptFlag {
-		fmt.Fprintf(os.Stderr, "\n🔐 Encrypting file with ML-KEM-768 + AES-256-GCM...\n")
-
-		kemPubKey, err := encryptor.LoadEncPublicKeyPEM(encKeyPath)
-		if err != nil {
-			return fmt.Errorf("failed to load ML-KEM public key from %q: %w", encKeyPath, err)
-		}
-
-		ciphertext, sharedSecret, err := encryptor.Encapsulate(kemPubKey)
-		if err != nil {
-			return fmt.Errorf("failed to encapsulate shared secret: %w", err)
-		}
-
-		encFilePath = filePath + ".qsenc"
-		if err := encryptor.EncryptFile(filePath, encFilePath, sharedSecret, ciphertext); err != nil {
-			return fmt.Errorf("failed to encrypt file: %w", err)
-		}
-
-		fmt.Fprintf(os.Stderr, "   ✅ Encrypted file: %s\n", encFilePath)
-	}
-
-	// ── Build manifest ─────────────────────────────────────────────────────
+	// ── Build and save manifest ────────────────────────────────────────────
 	fmt.Fprintf(os.Stderr, "📝 Building manifest...\n")
 	m := &manifest.Manifest{
-		Version:       "1.0",
+		Version:       manifest.CurrentVersion,
 		Filename:      basename,
 		FilePath:      absPath,
 		FileSizeBytes: fileSize,
 		Timestamp:     timestamp,
-		Algorithm:     "DILITHIUM-MODE3-SHA3-512",
+		Algorithm:     manifest.ExpectedAlgorithm,
 		SHA3Hash:      hashHex,
 		Signature:     base64.StdEncoding.EncodeToString(signature),
 		PublicKeyID:   keyID,
@@ -207,7 +208,6 @@ func runSeal(cmd *cobra.Command, args []string) error {
 		m.EncFile = encFilePath
 	}
 
-	// ── Save manifest ──────────────────────────────────────────────────────
 	if err := manifest.Save(m, outputPath); err != nil {
 		return fmt.Errorf("failed to save manifest to %q: %w", outputPath, err)
 	}
